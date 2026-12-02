@@ -1641,11 +1641,20 @@ func (cc *ClientConn) awaitOpenSlotForStreamLocked(cs *clientStream) error {
 
 // requires cc.wmu be held
 func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
+	// oohttp: RFC 9113 §6.2: 4-byte stream dependency + 1-byte weight.
+	const priorityParamLen = 5
 	first := true // first frame written (HEADERS is first, then CONTINUATION)
 	for len(hdrs) > 0 && cc.werr == nil {
+		limit := maxFrameSize
+		if first && cc.fr.HeaderPriority != nil && !cc.fr.HeaderPriority.IsZero() {
+			// oohttp: Framer.WriteHeaders adds the priority field to the
+			// first frame, so leave room for it or the frame exceeds the
+			// peer's max frame size.
+			limit -= priorityParamLen
+		}
 		chunk := hdrs
-		if len(chunk) > maxFrameSize {
-			chunk = chunk[:maxFrameSize]
+		if len(chunk) > limit {
+			chunk = chunk[:limit]
 		}
 		hdrs = hdrs[len(chunk):]
 		endHeaders := len(hdrs) == 0

@@ -5,6 +5,7 @@
 package http2_test
 
 import (
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -83,6 +84,47 @@ func testOOHTTPCustomConnectionPreface(t *testing.T) {
 	}
 	if got := hf.Priority; got.StreamDep != 13 || !got.Exclusive || got.Weight != 41 {
 		t.Errorf("HEADERS priority = %+v, want {StreamDep:13 Exclusive:true Weight:41}", got)
+	}
+}
+
+// A header block bigger than the peer's max frame size is split into HEADERS
+// and CONTINUATION frames. The priority field added to the HEADERS frame must
+// count toward the frame size, or the peer rejects it with FRAME_SIZE_ERROR.
+func TestOOHTTPLargeHeadersWithPriority(t *testing.T) {
+	synctest.Test(t, testOOHTTPLargeHeadersWithPriority)
+}
+func testOOHTTPLargeHeadersWithPriority(t *testing.T) {
+	tc := newTestClientConn(t, func(tr1 *http.Transport) {
+		tr1.HTTP2PriorityFrameSettings = &http.HTTP2PriorityFrameSettings{
+			HeaderFrame: &http.HTTP2Priority{StreamDep: 0, Exclusive: true, Weight: 255},
+		}
+	})
+	tc.greet() // peer sends no MAX_FRAME_SIZE, so the 16384 default applies
+
+	const maxFrameSize = 16384
+	req, _ := http.NewRequest("GET", "https://dummy.tld/", nil)
+	// Long enough that the encoded block is well over one frame.
+	req.Header.Set("Cookie", strings.Repeat("abcdefghijklmnopqrstuvwxyz0123456789", 1500))
+	tc.roundTrip(req)
+
+	hf := readFrame[*HeadersFrame](t, &tc.testConnFramer)
+	if !hf.HasPriority() {
+		t.Fatalf("HEADERS frame has no priority, want one")
+	}
+	if hf.Length > maxFrameSize {
+		t.Fatalf("HEADERS frame length = %v, want <= %v", hf.Length, maxFrameSize)
+	}
+	if hf.HeadersEnded() {
+		t.Fatalf("HEADERS frame has END_HEADERS, want CONTINUATION frames to follow")
+	}
+	for {
+		cf := readFrame[*ContinuationFrame](t, &tc.testConnFramer)
+		if cf.Length > maxFrameSize {
+			t.Fatalf("CONTINUATION frame length = %v, want <= %v", cf.Length, maxFrameSize)
+		}
+		if cf.HeadersEnded() {
+			break
+		}
 	}
 }
 
